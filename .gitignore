@@ -1,0 +1,22 @@
+.venv/
+__pycache__/
+*.pyc
+*.db
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+build/
+.env
+.idea/
+.vscode/
+# Python virtual env & local files
+venv/
+__pycache__/
+*.pyc
+.env
+*.db
+*.sqlite3
+
+# Flutter build & cache
+mobile/build/
+mobile/.dart_tool/
