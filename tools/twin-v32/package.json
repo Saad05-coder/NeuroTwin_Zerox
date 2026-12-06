@@ -1,0 +1,1 @@
+{"name":"neurotwin-twin-v32","private":true,"type":"module","scripts":{"test":"node --test motion.test.mjs","install-viewer":"node install.mjs"},"dependencies":{"three":"0.170.0","esbuild":"0.24.2"}}

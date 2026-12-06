@@ -1,35 +1,47 @@
+"""NeuroTwin V3 API: authenticated profiles and temporary video analysis."""
+import os
+import re
 from contextlib import asynccontextmanager
+from hashlib import sha256
+from hmac import compare_digest
+from pathlib import Path
+from secrets import token_urlsafe
+from tempfile import TemporaryDirectory
 from typing import Optional
-from fastapi import FastAPI, Depends, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, Depends, UploadFile, File, Form, HTTPException, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import desc
+from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field
-
-from .database import init_db, get_db, Patient, ExerciseSession
+from .database import init_db, get_db, Patient, PatientAccess, ExerciseSession
 from .analyzer import analyze_video
 
+MAX_UPLOAD_BYTES = 80 * 1024 * 1024
+ANALYSIS_VERSION = 'v3-world-1'
+ROOT = Path(__file__).resolve().parent
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app):
     init_db()
     yield
 
+app = FastAPI(title='NeuroTwin API v3', version='0.3.0', lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=os.getenv('NEUROTWIN_ORIGINS','http://localhost:8081,http://127.0.0.1:8081').split(','), allow_methods=['GET','POST'], allow_headers=['Authorization','Content-Type'])
 
-app = FastAPI(
-    title="NeuroTwin API",
-    version="0.2.0",
-    description="Prototype API for Parkinson's home rehabilitation movement indicators. Not for medical diagnosis.",
-    lifespan=lifespan,
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+@app.middleware('http')
+async def protect(request: Request, call_next):
+    if request.url.path == '/analyze':
+        length = request.headers.get('content-length')
+        if length is not None:
+            try:
+                if int(length) > MAX_UPLOAD_BYTES + 65536:
+                    return JSONResponse({'detail':'حجم الفيديو يتجاوز الحد المسموح.'}, 413)
+            except ValueError:
+                return JSONResponse({'detail':'حجم الطلب غير صالح.'}, 400)
+    response = await call_next(request)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 EXERCISES = [
     {
@@ -37,12 +49,11 @@ EXERCISES = [
         "name": "رفع الذراع الجانبي",
         "target_reps": 5,
         "duration": "30–60 ثانية",
-        "description": "ارفع ذراعك ببطء إلى أعلى مستوى الكتف أو فوقه ثم أعدها بهدوء إلى جانب الجسم.",
-        "instructions": "ضع الهاتف ثابتًا على مستوى الصدر بحيث يظهر الجذع والذراع كاملين. نفّذ الحركة ببطء وضمن حدود الراحة.",
+        "description": "ارفع ذراعك ببطء جانبيًا إلى مستوى الكتف أو أعلى ثم أعدها باسترخاء.",
         "steps": [
-            "قف أو اجلس باستقامة أمام الكاميرا مع إظهار الجذع والذراع كاملين.",
-            "ارفع الذراع ببطء للأعلى لمدة ثانيتين حتى تتجاوز مستوى الكتف.",
-            "أنزل الذراع بهدوء إلى وضع البداية وكرّر الحركة بانتظام.",
+            "قف أو اجلس باستقامة بمواجهة الكاميرا مع ظهور الجذع والذراع.",
+            "ارفع الذراع جانبيًا بهدوء لمدة ثانيتين حتى تصل لمستوى مريح.",
+            "أنزل الذراع بتحكم وكرر التمرين بالوتيرة نفسها.",
         ],
     },
     {
@@ -50,231 +61,200 @@ EXERCISES = [
         "name": "رفع الذراع للأمام",
         "target_reps": 5,
         "duration": "30–60 ثانية",
-        "description": "حركة رفع الذراع للأمام بمدى مريح لتعزيز مرونة الكتف والتحكم الحركي.",
-        "instructions": "اجلس أو قف بزاوية واضحة للكاميرا واجعل الكتف والمرفق والرسغ ظاهرين طوال التمرين.",
+        "description": "ارفع الذراع ممدودة للأمام ببطء لتعزيز مرونة مفصل الكتف.",
         "steps": [
-            "ابدأ والذراع ممدودة بجانب الجسم باسترخاء.",
-            "ارفع الذراع مستقيمة للأمام ببطء دون إجهاد الكتف.",
-            "أعد الذراع للأسفل بتحكم كامل قبل بدء التكرار التالي.",
+            "ابدأ بالذراع مسترخية بجانب الجسم.",
+            "ارفع الذراع مستقيمة للأمام بمحاذاة الصدر أو أعلى قليلاً.",
+            "أعد الذراع ببطء إلى وضع البداية.",
+        ],
+    },
+    {
+        "id": "elbow_flexion",
+        "name": "ثني وبسط المرفق",
+        "target_reps": 6,
+        "duration": "30–45 ثانية",
+        "description": "ثني الذراع من المرفق باتجاه الكتف ثم فردها كاملاً لتحسين التحكم الحركي.",
+        "steps": [
+            "ثبّت الكوع بالقرب من الجذع.",
+            "اثنِ الساعد للأعلى باتجاه الكتف ثم فرده بهدوء.",
+            "حافظ على سرعة منتظمة دون تأرجح الجسم.",
         ],
     },
 ]
 
-EXERCISE_MAP = {item["id"]: item for item in EXERCISES}
+EXERCISE_MAP = {e["id"]: e for e in EXERCISES}
 
 
 class PatientIn(BaseModel):
-    patient_id: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
-    display_name: Optional[str] = Field(default=None, max_length=120)
+    patient_id: str = Field(min_length=3,max_length=64,pattern=r'^[A-Za-z0-9_-]+$')
+    display_name: Optional[str] = Field(default=None,max_length=120)
     consent: bool
 
 
-@app.get("/health")
+def bearer(authorization: Optional[str] = Header(default=None)):
+    if authorization is None:
+        return None
+    match = re.fullmatch(r'Bearer ([A-Za-z0-9_-]{43,90})', authorization)
+    if not match:
+        raise HTTPException(403,'مفتاح الوصول غير صالح.')
+    return match[1]
+
+
+def digest(key):
+    return sha256(key.encode()).hexdigest()
+
+
+def authorized(db, patient_id, key):
+    patient = db.get(Patient,patient_id)
+    access = db.get(PatientAccess,patient_id)
+    if not patient or not access or not key or not compare_digest(access.key_hash,digest(key)):
+        raise HTTPException(403,'لا تملك صلاحية الوصول إلى هذا الملف.')
+    if not patient.consent:
+        raise HTTPException(403,'الموافقة غير مفعلة.')
+    return patient
+
+
+@app.get('/health')
 def health():
-    return {"status": "ok", "service": "NeuroTwin API", "version": "0.2.0"}
+    return {'status':'ok','service':'NeuroTwin API v3','version':'0.3.0'}
 
-
-@app.get("/exercises")
+@app.get('/exercises')
 def exercises():
     return EXERCISES
 
+@app.get('/twin',response_class=HTMLResponse)
+@app.get('/twin/',response_class=HTMLResponse)
+def twin():
+    path = ROOT/'twin_viewer.html'
+    if not path.is_file() or not path.read_text(encoding='utf-8').lstrip().lower().startswith(('<!doctype html','<html')):
+        return HTMLResponse('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><title>عارض الحركة</title><p>عارض الحركة غير متاح بعد.</p></html>',status_code=503)
+    return FileResponse(path,media_type='text/html')
 
-@app.post("/patients")
-def create_patient(payload: PatientIn, db: Session = Depends(get_db)):
+@app.get('/twin/subject.glb')
+def model():
+    path=ROOT/'subject.glb'
+    if not path.is_file():
+        raise HTTPException(503,'النموذج الثلاثي الأبعاد غير متاح بعد.')
+    return FileResponse(path,media_type='model/gltf-binary')
+
+@app.post('/patients')
+def register(payload: PatientIn,key=Depends(bearer),db:Session=Depends(get_db)):
     if not payload.consent:
-        raise HTTPException(400, "يجب الموافقة على معالجة بيانات النموذج التجريبي.")
-    patient = db.get(Patient, payload.patient_id)
+        raise HTTPException(400,'الموافقة مطلوبة.')
+    pid=payload.patient_id
+    patient=db.get(Patient,pid)
     if patient:
-        patient.consent = True
+        patient=authorized(db,pid,key)
         if payload.display_name:
-            patient.display_name = payload.display_name.strip()
+            patient.display_name=payload.display_name.strip()
     else:
-        patient = Patient(
-            id=payload.patient_id,
-            display_name=payload.display_name.strip() if payload.display_name else None,
-            consent=True,
-        )
+        key=key or token_urlsafe(32)
+        patient=Patient(id=pid,display_name=payload.display_name,consent=True)
         db.add(patient)
-    db.commit()
-    return {
-        "patient_id": patient.id,
-        "display_name": patient.display_name,
-        "consent": patient.consent,
-        "message": "تم حفظ الملف التجريبي والموافقة بنجاح.",
-    }
-
-
-def _compute_comparison(current: ExerciseSession, previous: Optional[ExerciseSession]) -> dict:
-    if previous is None:
-        return {
-            "has_previous": False,
-            "reps_delta": None,
-            "rom_delta": None,
-            "summary": "هذه أول جلسة مسجلة لهذا التمرين؛ ستُستخدم كمرجع للمقارنة في الجلسات القادمة.",
-        }
-    reps_delta = current.repetitions - previous.repetitions
-    rom_delta = None
-    if current.range_of_motion is not None and previous.range_of_motion is not None:
-        rom_delta = round(current.range_of_motion - previous.range_of_motion, 1)
-
-    reps_txt = f"{'+' if reps_delta > 0 else ''}{reps_delta} تكرار"
-    rom_txt = (
-        f"{'+' if rom_delta > 0 else ''}{rom_delta}° في مدى الحركة"
-        if rom_delta is not None
-        else "مدى الحركة غير متاح للمقارنة"
-    )
-    return {
-        "has_previous": True,
-        "previous_session_id": previous.id,
-        "previous_repetitions": previous.repetitions,
-        "previous_range_of_motion": previous.range_of_motion,
-        "reps_delta": reps_delta,
-        "rom_delta": rom_delta,
-        "summary": f"مقارنة بالجلسة السابقة: {reps_txt}، و{rom_txt}.",
-    }
-
-
-@app.post("/analyze")
-async def analyze(
-    patient_id: str = Form(...),
-    exercise_id: str = Form(...),
-    consent: bool = Form(...),
-    video: UploadFile = File(...),
-    db: Session = Depends(get_db),
-):
-    if not consent:
-        raise HTTPException(400, "الموافقة مطلوبة قبل تحليل الفيديو.")
-    if exercise_id not in EXERCISE_MAP:
-        raise HTTPException(400, "التمرين المختار غير موجود.")
-
-    patient = db.get(Patient, patient_id)
-    if not patient or not patient.consent:
-        raise HTTPException(400, "أنشئ ملف المريض وسجل الموافقة أولًا.")
-
-    allowed = {"video/mp4", "video/quicktime", "video/x-msvideo", "application/octet-stream"}
-    if video.content_type not in allowed and not (video.filename or "").lower().endswith(
-        (".mp4", ".mov", ".avi")
-    ):
-        raise HTTPException(415, "صيغة الفيديو غير مدعومة. استخدم MP4 أو MOV أو AVI.")
-
-    content = await video.read()
-    if len(content) < 1024:
-        raise HTTPException(400, "ملف الفيديو فارغ أو صغير جدًا.")
-    if len(content) > 80 * 1024 * 1024:
-        raise HTTPException(413, "حجم الفيديو يتجاوز 80 ميجابايت.")
-
+        try:
+            db.flush()
+            db.add(PatientAccess(patient_id=pid,key_hash=digest(key)))
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(403,'تعذر إنشاء الملف.')
     try:
-        result = analyze_video(content, exercise_id=exercise_id)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc))
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(403,'تعذر حفظ الملف.')
+    return {'patient_id':pid,'display_name':patient.display_name,'consent':True,'access_key':key,'message':'تم حفظ الملف.'}
 
-    previous = (
-        db.query(ExerciseSession)
-        .filter_by(patient_id=patient_id, exercise_id=exercise_id)
-        .order_by(desc(ExerciseSession.created_at), desc(ExerciseSession.id))
-        .first()
-    )
 
-    record = ExerciseSession(
-        patient_id=patient_id,
-        exercise_id=exercise_id,
-        repetitions=result["repetitions"],
-        range_of_motion=result["range_of_motion"],
-        avg_rep_seconds=result.get("avg_rep_seconds"),
-        data_quality=result["data_quality"],
-        feedback=result["feedback"],
-    )
+def public_result(record):
+    return {k:getattr(record,k) for k in ('exercise_id','repetitions','range_of_motion','avg_rep_seconds','data_quality','feedback','side','coverage','analysis_version')} | {'session_id':record.id,'exercise_name':EXERCISE_MAP.get(record.exercise_id,{}).get('name',record.exercise_id),'created_at':record.created_at.isoformat() if record.created_at else None}
+
+
+def comparison(db,record):
+    previous = None
+    if record.data_quality == 'good':
+        previous=db.query(ExerciseSession).filter_by(patient_id=record.patient_id,exercise_id=record.exercise_id,side=record.side,analysis_version=record.analysis_version,data_quality='good').filter(ExerciseSession.id!=record.id).order_by(ExerciseSession.created_at.desc(),ExerciseSession.id.desc()).first()
+    if previous is None:
+        return {'has_previous':False,'summary':'لا توجد جلسة سابقة قابلة للمقارنة بجودة رصد كافية.'}
+    rd=record.repetitions-previous.repetitions
+    rom=round(record.range_of_motion-previous.range_of_motion,1) if record.range_of_motion is not None and previous.range_of_motion is not None else None
+    return {'has_previous':True,'previous_session_id':previous.id,'reps_delta':rd,'rom_delta':rom,'summary':f'فرق التكرارات: {rd:+d}.'+(f' فرق مدى الحركة المقدّر: {rom:+.1f}°.' if rom is not None else '')}
+
+@app.post('/analyze')
+def analyze(patient_id:str=Form(...),exercise_id:str=Form(...),consent:bool=Form(...),video:UploadFile=File(...),key=Depends(bearer),db:Session=Depends(get_db),save_evidence:bool=Form(False)):
+    try:
+        if not consent or exercise_id not in EXERCISE_MAP:
+            raise HTTPException(400,'تحقق من الموافقة والتمرين.')
+        authorized(db,patient_id,key)
+        suffix=Path(video.filename or '').suffix.lower()
+        if suffix not in ('.mp4','.mov','.avi'):
+            raise HTTPException(415,'صيغة الفيديو غير مدعومة.')
+        with TemporaryDirectory(prefix='neurotwin-') as folder:
+            path=Path(folder)/('clip'+suffix)
+            count=0
+            with path.open('wb') as out:
+                while chunk:=video.file.read(1024*1024):
+                    count+=len(chunk)
+                    if count>MAX_UPLOAD_BYTES:
+                        raise HTTPException(413,'حجم الفيديو يتجاوز الحد المسموح.')
+                    out.write(chunk)
+            if count<1024:
+                raise HTTPException(400,'الفيديو صغير جدًا.')
+            try:
+                result=analyze_video(path,exercise_id)
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from exc
+    finally:
+        video.file.close()
+    record=ExerciseSession(patient_id=patient_id,exercise_id=exercise_id,analysis_version=ANALYSIS_VERSION,**{k:result[k] for k in ('repetitions','range_of_motion','avg_rep_seconds','data_quality','feedback','side','coverage')})
     db.add(record)
+    db.flush()
+    comp=comparison(db,record)
+    if save_evidence:
+        from .evidence import store_evidence
+        store_evidence(db,record,result)
     db.commit()
     db.refresh(record)
+    return {**result,**public_result(record),'patient_id':patient_id,'target_reps':EXERCISE_MAP[exercise_id]['target_reps'],'comparison':comp,'notice':'مؤشرات تقديرية وليست تشخيصًا طبيًا. لا يُحتفظ بالفيديو بعد المعالجة.'}
 
-    comparison = _compute_comparison(record, previous)
-    ex_info = EXERCISE_MAP[exercise_id]
+@app.post('/demo/analyze')
+def demo():
+    path=ROOT/'demo.avi'
+    if not path.is_file():
+        raise HTTPException(503,'الفيديو التجريبي غير متاح بعد.')
+    try:
+        result=analyze_video(path,'arm_raise')
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
+    result['motion']['source']='synthetic_video'
+    return {**result,'exercise_id':'arm_raise','exercise_name':EXERCISE_MAP['arm_raise']['name'],'target_reps':5,'comparison':{'has_previous':False,'summary':'عرض تجريبي غير محفوظ.'},'notice':'فيديو اصطناعي للعرض وليس نتيجة مريض.'}
 
-    return {
-        "session_id": record.id,
-        "patient_id": patient_id,
-        "exercise_id": exercise_id,
-        "exercise_name": ex_info["name"],
-        "target_reps": ex_info["target_reps"],
-        "repetitions": record.repetitions,
-        "range_of_motion": record.range_of_motion,
-        "avg_rep_seconds": record.avg_rep_seconds,
-        "data_quality": record.data_quality,
-        "feedback": record.feedback,
-        "valid_frames": result["valid_frames"],
-        "comparison": comparison,
-        "notice": "مؤشرات تجريبية وليست تقييمًا أو تشخيصًا طبيًا. تم حذف الفيديو فور التحليل.",
-    }
+@app.get('/patients/{patient_id}/sessions')
+def sessions(patient_id:str,key=Depends(bearer),db:Session=Depends(get_db)):
+    authorized(db,patient_id,key)
+    return [public_result(r) for r in db.query(ExerciseSession).filter_by(patient_id=patient_id).order_by(ExerciseSession.created_at.desc(),ExerciseSession.id.desc()).all()]
 
+@app.get('/patients/{patient_id}/therapist-report')
+def report(patient_id:str,key=Depends(bearer),db:Session=Depends(get_db)):
+    patient=authorized(db,patient_id,key)
+    rows=db.query(ExerciseSession).filter_by(patient_id=patient_id).order_by(ExerciseSession.created_at.desc(),ExerciseSession.id.desc()).all()
+    lines=['تقرير NeuroTwin للتأهيل المنزلي',f'المريض: {patient.display_name or patient.id}',f'عدد الجلسات: {len(rows)}']
+    for r in rows[:20]:
+        side={'left':'يسار','right':'يمين'}.get(r.side,'غير محدد')
+        lines.append(f"{EXERCISE_MAP.get(r.exercise_id,{}).get('name',r.exercise_id)} | {side} | {r.repetitions} تكرار | مدى تقديري {r.range_of_motion if r.range_of_motion is not None else '—'}° | جودة {'جيدة' if r.data_quality=='good' else 'محدودة'}")
+    lines.append('مؤشرات مساعدة لا تُعد تشخيصًا ولا بديلًا عن أخصائي التأهيل.')
+    return {'patient_id':patient_id,'total_sessions':len(rows),'total_reps':sum(r.repetitions for r in rows),'shareable_text':'\n'.join(lines)}
 
-@app.get("/patients/{patient_id}/sessions")
-def sessions(patient_id: str, db: Session = Depends(get_db)):
-    if not db.get(Patient, patient_id):
-        raise HTTPException(404, "المريض غير موجود.")
-    rows = (
-        db.query(ExerciseSession)
-        .filter_by(patient_id=patient_id)
-        .order_by(desc(ExerciseSession.created_at), desc(ExerciseSession.id))
-        .all()
-    )
-    return [
-        {
-            "session_id": r.id,
-            "exercise_id": r.exercise_id,
-            "exercise_name": EXERCISE_MAP.get(r.exercise_id, {}).get("name", r.exercise_id),
-            "repetitions": r.repetitions,
-            "range_of_motion": r.range_of_motion,
-            "avg_rep_seconds": r.avg_rep_seconds,
-            "data_quality": r.data_quality,
-            "feedback": r.feedback,
-            "created_at": r.created_at.isoformat() if r.created_at else None,
-        }
-        for r in rows
-    ]
+from .live import router as live_router
+app.include_router(live_router)
 
+from .therapist import router as therapist_router
+app.include_router(therapist_router)
 
-@app.get("/patients/{patient_id}/therapist-report")
-def therapist_report(patient_id: str, db: Session = Depends(get_db)):
-    """Generates a consent-verified summary report ready to share with a physical therapist."""
-    patient = db.get(Patient, patient_id)
-    if not patient:
-        raise HTTPException(404, "المريض غير موجود.")
-    if not patient.consent:
-        raise HTTPException(403, "لا يمكن مشاركة التقرير دون موافقة المريض.")
+from .care import router as care_router
+app.include_router(care_router)
 
-    rows = (
-        db.query(ExerciseSession)
-        .filter_by(patient_id=patient_id)
-        .order_by(desc(ExerciseSession.created_at), desc(ExerciseSession.id))
-        .all()
-    )
-    total_sessions = len(rows)
-    total_reps = sum(r.repetitions for r in rows)
-    roms = [r.range_of_motion for r in rows if r.range_of_motion is not None]
-    avg_rom = round(sum(roms) / len(roms), 1) if roms else None
-    best_rom = round(max(roms), 1) if roms else None
+from .portal import router as portal_router
+app.include_router(portal_router)
 
-    latest = rows[0] if rows else None
-    report_lines = [
-        f"تقرير متابعة التمارين المنزلية — NeuroTwin (نموذج تجريبي)",
-        f"المريض: {patient.display_name or patient.id} ({patient.id})",
-        f"إجمالي الجلسات المسجلة: {total_sessions} | إجمالي التكرارات: {total_reps}",
-        f"متوسط مدى الحركة: {avg_rom if avg_rom is not None else 'غير متاح'}° | أعلى مدى حركة: {best_rom if best_rom is not None else 'غير متاح'}°",
-    ]
-    if latest:
-        ex_name = EXERCISE_MAP.get(latest.exercise_id, {}).get("name", latest.exercise_id)
-        report_lines.append(
-            f"آخر جلسة ({ex_name}): {latest.repetitions} تكرارات، مدى {latest.range_of_motion or 'غير متاح'}°، جودة التتبع: {latest.data_quality}"
-        )
-    report_lines.append("ملاحظة: مؤشرات حركية أولية للمتابعة بين الجلسات وليست تشخيصًا طبيًا.")
-
-    return {
-        "patient_id": patient.id,
-        "display_name": patient.display_name,
-        "total_sessions": total_sessions,
-        "total_reps": total_reps,
-        "average_rom": avg_rom,
-        "best_rom": best_rom,
-        "shareable_text": "\n".join(report_lines),
-    }
+from .evidence import router as evidence_router
+app.include_router(evidence_router)

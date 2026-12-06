@@ -1,0 +1,5 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';import {readPlan,livePayload} from './care-save.mjs';
+const id='a1234567-1234-1234-1234-123456789abc';const s={status:'stopped',exercise:'arm_raise',side:'left',repetitions:2,target:3,rom:55,pace:2,coverage:.9,elapsed:9};
+test('plan link validates fields and bounds',()=>{assert.deepEqual(readPlan(`?plan=${id}&exercise=arm_raise&side=right&target=3`),{id,exercise:'arm_raise',side:'right',target:3});assert.equal(readPlan(`?plan=${id}&exercise=arm_raise&side=left&target=31`),null);assert.equal(readPlan('?plan=bad'),null);});
+test('only finished nonempty sessions can be saved',()=>{assert.equal(livePayload({...s,status:'active'},id,null,'40'),null);assert.equal(livePayload({...s,repetitions:0},id,null,'40'),null);assert.equal(livePayload({...s,coverage:0},id,null,'40'),null);});
+test('summary contains no raw pose or video and preserves plan target',()=>{const p=livePayload({...s,points:[1,2,3],video:'private'},id,{id},'40');assert.equal(p.plan_id,id);assert.equal(p.target,3);assert.equal(p.repetitions,2);assert.equal(p.consent,true);assert.ok(!('points' in p));assert.ok(!('video' in p));});

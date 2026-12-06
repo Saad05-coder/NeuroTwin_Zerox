@@ -1,30 +1,34 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-
 import 'package:neurotwin/main.dart';
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
-
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
-
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
+  testWidgets('Consent is explicit and demo does not manufacture metrics', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1360, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(const NeuroTwinApp());
     await tester.pump();
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    final consent = find.byType(CheckboxListTile);
+    expect(tester.widget<CheckboxListTile>(consent).value, isFalse);
+    expect(find.text('شاهد تمرينًا توضيحيًا'), findsOneWidget);
+    await tester.tap(find.text('شاهد تمرينًا توضيحيًا'));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.textContaining('نتائج التحليل:'), findsNothing);
+    expect(find.text('معاينة التمرين'), findsOneWidget);
+    expect(tester.widget<CheckboxListTile>(consent).value, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Compact dashboard renders without an overflow', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(const NeuroTwinApp());
+    await tester.pump();
+    expect(find.text('الملف التجريبي والموافقة'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

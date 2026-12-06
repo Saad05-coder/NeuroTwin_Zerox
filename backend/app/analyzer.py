@@ -1,216 +1,167 @@
+"""NeuroTwin motion engine: estimated 3D geometry, quality gates and rep FSM."""
+from dataclasses import dataclass
+from pathlib import Path
+from statistics import median
+from typing import Optional
 import math
 import tempfile
-import os
-from typing import Optional
+
+POSE_POINTS = (0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)
+SIDES = {'left': (11, 13, 15, 23), 'right': (12, 14, 16, 24)}
+THRESHOLDS = {'arm_raise': (25, 80), 'shoulder_flexion': (25, 80), 'elbow_flexion': (25, 88)}
+
+@dataclass
+class Observation:
+    t: float
+    angles: dict
+    points: dict
 
 
-def _angle_at_shoulder(hip, shoulder, wrist) -> Optional[float]:
-    """Calculates the 2D angle (in degrees) between torso (shoulder->hip) and arm (shoulder->wrist)."""
-    a = (hip[0] - shoulder[0], hip[1] - shoulder[1])
-    b = (wrist[0] - shoulder[0], wrist[1] - shoulder[1])
-    na = math.hypot(*a)
-    nb = math.hypot(*b)
-    if na == 0 or nb == 0:
+def _angle(a, b, c) -> Optional[float]:
+    if not (len(a) == len(b) == len(c)):
         return None
-    dot = a[0] * b[0] + a[1] * b[1]
-    cosine = max(-1.0, min(1.0, dot / (na * nb)))
-    return math.degrees(math.acos(cosine))
+    u = [x-y for x,y in zip(a,b)]
+    v = [x-y for x,y in zip(c,b)]
+    n = math.hypot(*u)*math.hypot(*v)
+    if not math.isfinite(n) or n < 1e-9:
+        return None
+    return math.degrees(math.acos(max(-1., min(1., sum(x*y for x,y in zip(u,v))/n))))
 
 
-def _smooth_angles(angles: list[float], window: int = 3) -> list[float]:
-    """Applies a simple moving average filter to reduce frame-to-frame pose jitter."""
-    if len(angles) < window:
-        return angles
-    smoothed = []
-    half = window // 2
-    for i in range(len(angles)):
-        start = max(0, i - half)
-        end = min(len(angles), i + half + 1)
-        smoothed.append(sum(angles[start:end]) / (end - start))
-    return smoothed
+def _valid(a):
+    return isinstance(a, (int,float)) and math.isfinite(a) and 0 <= a <= 180
 
 
-def analyze_video(video_bytes: bytes, exercise_id: str = "arm_raise") -> dict:
-    """
-    Analyzes home rehabilitation exercise videos using MediaPipe Pose.
-    Returns repetition count, approximate range of motion (ROM), smoothness/tempo score,
-    data quality indicator, and actionable Arabic guidance.
-    Raises ValueError when the video cannot be decoded or landmarks are unclear.
-    """
+def _percentile(values, p):
+    s = sorted(values)
+    x = (len(s)-1)*p
+    i = int(x)
+    return s[i] + (s[min(i+1,len(s)-1)]-s[i])*(x-i)
+
+
+def _metrics(obs, side, exercise_id):
+    low, high = THRESHOLDS[exercise_id]
+    trace = [(o.t, o.angles.get(side)) for o in obs]
+    valid = [a for _,a in trace if _valid(a)]
+    state = 'seek_low'
+    hold = None
+    start = None
+    durations = []
+    prev = None
+    window = []
+    for t,a in trace:
+        if not _valid(a) or (prev is not None and t-prev > .20):
+            state, hold, start = 'seek_low', None, None
+            window.clear()
+        prev = t
+        if not _valid(a):
+            continue
+        window.append(a)
+        window = window[-3:]
+        a = median(window)
+        if state == 'ready':
+            if a > low:
+                start, state, hold = t, 'seek_high', None
+            continue
+        condition = a >= high if state == 'seek_high' else a <= low
+        if not condition:
+            hold = None
+            continue
+        if hold is None:
+            hold = t
+        if t-hold+1e-9 < .25:
+            continue
+        if state == 'seek_low':
+            state = 'ready'
+        elif state == 'seek_high':
+            state = 'return'
+        elif state == 'return':
+            if start is not None:
+                durations.append(t-start)
+            state, start = 'ready', None
+        hold = None
+    return {'repetitions': len(durations), 'range_of_motion': round(_percentile(valid,.95)-_percentile(valid,.05),1) if valid else None,
+            'avg_rep_seconds': round(sum(durations)/len(durations),2) if durations else None,
+            'coverage': len(valid)/len(obs) if obs else 0., 'valid_frames': len(valid)}
+
+
+def summarize(observations, fps, exercise_id='arm_raise'):
+    if exercise_id not in THRESHOLDS:
+        raise ValueError('التمرين غير مدعوم.')
+    obs = list(observations)
+    if len(obs)<2 or obs[-1].t-obs[0].t<1.5:
+        raise ValueError('الفيديو قصير جدًا لإتمام القياس.')
+    if any(not math.isfinite(o.t) for o in obs) or any(b.t<=a.t for a,b in zip(obs,obs[1:])):
+        raise ValueError('التوقيت غير صالح.')
+    bilateral = {s: _metrics(obs,s,exercise_id) for s in SIDES}
+    # Prefer the most observable side, then the side with more complete movements.
+    side = max(SIDES, key=lambda s:(bilateral[s]['coverage'],bilateral[s]['repetitions'],bilateral[s]['range_of_motion'] or 0))
+    m = bilateral[side]
+    if m['coverage']<.5 or m['valid_frames']<15:
+        raise ValueError('الرصد غير كافٍ. أظهر الجذع والذراع بوضوح.')
+    quality = 'good' if m['coverage']>=.85 else 'limited'
+    trace = [[round(o.t,4), o.angles.get(side) if _valid(o.angles.get(side)) else None] for o in obs]
+    frames = [{'t':round(o.t,4),'angle':a,'points':[o.points.get(k) for k in POSE_POINTS]} for o,(_,a) in zip(obs,trace)]
+    return {**m,'side':side,'bilateral':bilateral,'data_quality':quality,
+            'angle_series':trace,'keyframes_3d':frames,
+            'motion':{'source':'observed_video','coordinate_space':'mediapipe_world_meters','points':list(POSE_POINTS),'fps':round((len(obs)-1)/(obs[-1].t-obs[0].t),3),'frames':frames},
+            'feedback':f"رُصدت {m['repetitions']} تكرارات بمدى حركة تقديري {m['range_of_motion']}°. المؤشرات ليست تقييمًا سريريًا."}
+
+
+def analyze_video(video, exercise_id='arm_raise'):
+    """Accept a path owned by caller, or legacy bytes (temporary file owned here)."""
+    if isinstance(video,(bytes,bytearray)):
+        with tempfile.TemporaryDirectory(prefix='neurotwin-') as folder:
+            path = Path(folder)/'clip.mp4'
+            path.write_bytes(video)
+            return analyze_video(path,exercise_id)
+    if exercise_id not in THRESHOLDS:
+        raise ValueError('التمرين غير مدعوم.')
     try:
         import cv2
         import mediapipe as mp
-    except Exception as exc:
-        raise ValueError("مكتبات تحليل الفيديو غير جاهزة. تحقق من تثبيت المتطلبات.") from exc
-
-    suffix = ".mp4"
-    fd, path = tempfile.mkstemp(suffix=suffix)
-    os.close(fd)
+    except ImportError as exc:
+        raise ValueError('مكتبات تحليل الفيديو غير متوفرة.') from exc
+    cap = cv2.VideoCapture(str(video))
     try:
-        with open(path, "wb") as f:
-            f.write(video_bytes)
-
-        cap = cv2.VideoCapture(path)
         if not cap.isOpened():
-            raise ValueError("تعذر فتح الفيديو. جرّب ملف MP4 أو MOV صالحًا.")
-
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        if fps <= 0 or fps > 120:
-            fps = 30.0
-
-        # Sample ~15 frames per second to ensure fast (<30s) processing while keeping temporal precision
-        step = max(1, int(round(fps / 15.0)))
-
-        pose = mp.solutions.pose
-        raw_angles: list[float] = []
-        wrist_rel_heights: list[float] = []
-        timestamps: list[float] = []
-        valid_frames = 0
-        sampled_frames = 0
-        frame_count = 0
-
-        # Thresholds tuned per exercise type
-        raise_margin = 0.04 if exercise_id == "arm_raise" else 0.02
-
-        with pose.Pose(
-            static_image_mode=False,
-            model_complexity=1,
-            enable_segmentation=False,
-            min_detection_confidence=0.55,
-            min_tracking_confidence=0.55,
-        ) as model:
-            while frame_count < 2400:
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                frame_count += 1
-                if (frame_count - 1) % step != 0:
-                    continue
-
-                sampled_frames += 1
-                # Resize large frames for faster inference without losing landmark accuracy
-                h, w = frame.shape[:2]
-                if max(h, w) > 640:
-                    scale = 640.0 / max(h, w)
-                    frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
-
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                result = model.process(rgb)
-                if not result.pose_landmarks:
-                    continue
-
-                lm = result.pose_landmarks.landmark
-                choices = [
-                    (
-                        pose.PoseLandmark.LEFT_HIP.value,
-                        pose.PoseLandmark.LEFT_SHOULDER.value,
-                        pose.PoseLandmark.LEFT_WRIST.value,
-                    ),
-                    (
-                        pose.PoseLandmark.RIGHT_HIP.value,
-                        pose.PoseLandmark.RIGHT_SHOULDER.value,
-                        pose.PoseLandmark.RIGHT_WRIST.value,
-                    ),
-                ]
-                selected = None
-                best_vis = 0.0
-                for hi, si, wi in choices:
-                    vis = min(lm[hi].visibility, lm[si].visibility, lm[wi].visibility)
-                    if vis >= 0.55 and vis > best_vis:
-                        best_vis = vis
-                        selected = (hi, si, wi)
-
-                if selected is None:
-                    continue
-
-                hi, si, wi = selected
-                hip = (lm[hi].x, lm[hi].y)
-                shoulder = (lm[si].x, lm[si].y)
-                wrist = (lm[wi].x, lm[wi].y)
-
-                angle = _angle_at_shoulder(hip, shoulder, wrist)
-                if angle is None:
-                    continue
-
-                valid_frames += 1
-                raw_angles.append(angle)
-                # Positive value means wrist is above shoulder (since y=0 is top of image)
-                wrist_rel_heights.append(shoulder[1] - wrist[1])
-                timestamps.append(frame_count / fps)
-
-        cap.release()
-
-        if valid_frames < 8:
-            raise ValueError(
-                "لم تظهر نقاط الجسم بوضوح كافٍ. حسّن الإضاءة وأظهر الجذع والذراع كاملين ثم أعد التسجيل."
-            )
-
-        angles = _smooth_angles(raw_angles, window=3)
-
-        # Hysteresis + minimum hold duration (debounce) to prevent false rep counts from tremor/jitter
-        reps = 0
-        phase = "down"
-        up_enter_time: Optional[float] = None
-        rep_durations: list[float] = []
-        last_cycle_start = timestamps[0] if timestamps else 0.0
-
-        up_threshold = raise_margin
-        down_threshold = -0.01  # Hysteresis band prevents rapid toggling around shoulder level
-
-        for rel_h, t in zip(wrist_rel_heights, timestamps):
-            if phase == "down" and rel_h > up_threshold:
-                phase = "up"
-                up_enter_time = t
-            elif phase == "up" and rel_h < down_threshold:
-                # Require at least 0.35s in raised state to filter accidental spikes
-                if up_enter_time is not None and (t - up_enter_time) >= 0.35:
-                    reps += 1
-                    rep_durations.append(round(t - last_cycle_start, 2))
-                    last_cycle_start = t
-                phase = "down"
-                up_enter_time = None
-
-        # Use 5th and 95th percentile bounds when enough frames exist to ignore single-frame outliers
-        sorted_angles = sorted(angles)
-        if len(sorted_angles) >= 12:
-            low_idx = max(0, int(0.05 * len(sorted_angles)))
-            high_idx = min(len(sorted_angles) - 1, int(0.95 * len(sorted_angles)))
-            rom = round(max(0.0, sorted_angles[high_idx] - sorted_angles[low_idx]), 1)
-        else:
-            rom = round(max(angles) - min(angles), 1)
-
-        valid_ratio = (valid_frames / sampled_frames) if sampled_frames > 0 else 0.0
-        quality = "good" if (valid_frames >= 20 and valid_ratio >= 0.45) else "limited"
-
-        avg_pace = round(sum(rep_durations) / len(rep_durations), 1) if rep_durations else None
-
-        if quality == "good" and reps > 0:
-            feedback = (
-                f"تم رصد {reps} تكرارات بمدى حركة تقريبي {rom}°"
-                + (f" ومتوسط زمن {avg_pace} ثانية للتكرار." if avg_pace else ".")
-                + " حافظ على ثبات الكاميرا عند مقارنة الجلسات."
-            )
-        elif quality == "good" and reps == 0:
-            feedback = (
-                "تم تتبع الجسم بوضوح، لكن لم تُكتمل دورة رفع وخفض كاملة للذراع. "
-                "ارفع الذراع أعلى مستوى الكتف ثم أعدها ببطء."
-            )
-        else:
-            feedback = (
-                "جودة التتبع محدودة بسبب الإضاءة أو زاوية التصوير؛ "
-                "أعد التسجيل بإضاءة أفضل وظهور الجذع والذراع كاملين."
-            )
-
-        return {
-            "repetitions": reps,
-            "range_of_motion": rom,
-            "avg_rep_seconds": avg_pace,
-            "data_quality": quality,
-            "feedback": feedback,
-            "valid_frames": valid_frames,
-        }
+            raise ValueError('تعذر فتح الفيديو.')
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if not math.isfinite(fps) or not 1<=fps<=120:
+            raise ValueError('معدل إطارات الفيديو غير صالح.')
+        step=max(1,round(fps/15))
+        obs=[]
+        with mp.solutions.pose.Pose(model_complexity=1, min_detection_confidence=.5,min_tracking_confidence=.5) as model:
+            i=0
+            while True:
+                ok,frame=cap.read()
+                if not ok: break
+                if i/fps>=60:
+                    raise ValueError('مدة الفيديو تتجاوز دقيقة واحدة.')
+                t=i/fps
+                i+=1
+                if (i-1)%step: continue
+                h,w=frame.shape[:2]
+                if max(h,w)>640:
+                    scale=640/max(h,w)
+                    frame=cv2.resize(frame,(max(1,round(w*scale)),max(1,round(h*scale))))
+                result=model.process(cv2.cvtColor(frame,cv2.COLOR_BGR2RGB))
+                points={}; angles={}
+                if result.pose_world_landmarks and result.pose_landmarks:
+                    world=result.pose_world_landmarks.landmark
+                    image=result.pose_landmarks.landmark
+                    for k in POSE_POINTS:
+                        p=world[k]; q=image[k]
+                        if q.visibility>=.6 and 0<=q.x<=1 and 0<=q.y<=1 and all(math.isfinite(x) for x in (p.x,p.y,p.z)):
+                            points[k]=[round(p.x,5),round(p.y,5),round(p.z,5)]
+                    for side,(s,e,w,h) in SIDES.items():
+                        needed=(s,e,w) if exercise_id=='elbow_flexion' else (s,e,h)
+                        if all(k in points for k in needed):
+                            a,b,c=(points[k] for k in needed) if exercise_id=='elbow_flexion' else (points[h],points[s],points[e])
+                            angle=_angle(a,b,c)
+                            if angle is not None:
+                                angles[side]=round(180-angle if exercise_id=='elbow_flexion' else angle,2)
+                obs.append(Observation(t,angles,points))
+        return summarize(obs,fps,exercise_id)
     finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        cap.release()
